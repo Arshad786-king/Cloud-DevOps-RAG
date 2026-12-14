@@ -1,0 +1,23 @@
+# Core LangChain stack (stable 0.3.x line)
+langchain>=0.3.27,<1.0
+langchain-core>=0.3.72,<1.0
+langchain-text-splitters>=0.3.8,<1.0
+
+# Semantic chunking (LangChain SemanticChunker)
+langchain-experimental>=0.3.4,<1.0
+langchain-google-genai>=2.1.5,<3.0
+
+# Document loading
+pypdf>=5.1.0
+
+# Vector store (Stage 2 indexing and retrieval)
+chromadb>=1.0,<2.0
+
+# Configuration
+python-dotenv>=1.0.1
+
+# Testing
+pytest>=8.3.0
+
+# Used by the semantic chunker for distance calculations
+numpy>=1.26
