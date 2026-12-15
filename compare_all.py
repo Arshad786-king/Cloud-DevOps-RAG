@@ -32,6 +32,7 @@ from src.config import (
     has_gemini_api_key,
 )
 from src.loaders import DocumentLoader
+from src.logging_utils import LOG_LEVELS, configure_logging
 
 _WORD_RE = re.compile(r"[a-z0-9_]+")
 
@@ -78,7 +79,12 @@ def main(argv: list[str] | None = None) -> int:
         "--include-semantic", action="store_true",
         help="Run semantic chunking too (needs GEMINI_API_KEY)",
     )
+    parser.add_argument(
+        "--log-level", choices=LOG_LEVELS, default=None,
+        help="Log level for pipeline events (default: RAG_LOG_LEVEL or WARNING)",
+    )
     args = parser.parse_args(argv)
+    configure_logging(args.log_level)
 
     loader = DocumentLoader(base_dir=BASE_DIR)
     report = loader.load_paths(args.input)
@@ -90,11 +96,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {error.path}: {error.reason}")
         return 1
 
-    cleaned = [
-        Document(page_content=clean_text(doc.page_content), metadata=doc.metadata)
-        for doc in documents
-        if clean_text(doc.page_content).strip()
-    ]
+    # Clean once per document, then tell the chunkers the text is clean.
+    cleaned: list[Document] = []
+    for document in documents:
+        text = clean_text(document.page_content)
+        if text.strip():
+            cleaned.append(Document(page_content=text, metadata=document.metadata))
     source_text = "\n".join(doc.page_content for doc in cleaned)
     source_words = vocabulary(source_text)
 
@@ -123,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             chunker = get_chunker(strategy, args.chunk_size, args.overlap)
-            chunks = chunker.split_documents(cleaned)
+            chunks = chunker.split_documents(cleaned, clean=False)
         except MissingAPIKeyError as exc:
             print(f"{strategy:<12} {'skipped':>7}  ({exc})")
             continue

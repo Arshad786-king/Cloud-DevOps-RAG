@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import sys
+import types
 from pathlib import Path
 
 import pytest
 from langchain_core.documents import Document
 
+from src import chunking as chunking_module
 from src.chunking import (
     FixedSizeChunker,
     MarkdownChunker,
@@ -244,3 +247,108 @@ def test_chunks_store_chunk_length_and_index() -> None:
     for chunk in chunks:
         assert chunk.metadata["chunk_length"] == len(chunk.page_content)
         assert isinstance(chunk.metadata["chunk_index"], int)
+
+
+# -- tokenizer selection ----------------------------------------------------
+
+
+def test_regex_tokenizer_is_the_default_and_reported() -> None:
+    chunker = TokenChunker(chunk_size=20, chunk_overlap=5)
+    chunks = chunker.split_documents([make_document()])
+
+    assert chunker.tokenizer_name == "regex"
+    assert chunker.describe()["tokenizer"] == "regex"
+    assert "model tokens are usually fewer" in chunker.describe()["tokenizer_note"]
+    assert all(chunk.metadata["tokenizer"] == "regex" for chunk in chunks)
+
+
+def test_auto_tokenizer_falls_back_when_tiktoken_is_missing(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "tiktoken", None)
+
+    chunker = TokenChunker(chunk_size=20, chunk_overlap=5, tokenizer="auto")
+
+    assert chunker.tokenizer_name == "regex"
+    assert chunker.count_tokens("docker run -d nginx") == 5
+
+
+def test_explicit_tiktoken_without_package_raises(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "tiktoken", None)
+
+    with pytest.raises(ChunkConfigError, match="tiktoken package"):
+        TokenChunker(chunk_size=10, chunk_overlap=0, tokenizer="tiktoken")
+
+
+def test_unknown_tokenizer_raises() -> None:
+    with pytest.raises(ChunkConfigError, match="Unknown tokenizer"):
+        TokenChunker(chunk_size=10, chunk_overlap=0, tokenizer="magic")
+
+
+def test_tiktoken_tokenizer_is_used_when_available(monkeypatch) -> None:
+    class FakeEncoding:
+        def encode_ordinary(self, text: str) -> list[int]:
+            return [ord(character) for character in text]
+
+        def decode(self, ids: list[int]) -> str:
+            return "".join(chr(value) for value in ids)
+
+    fake_module = types.ModuleType("tiktoken")
+    fake_module.get_encoding = lambda name: FakeEncoding()
+    monkeypatch.setitem(sys.modules, "tiktoken", fake_module)
+
+    chunker = TokenChunker(chunk_size=5, chunk_overlap=0, tokenizer="tiktoken")
+    chunks = chunker.split_documents(
+        [Document(page_content="abcdefghij", metadata={"source": "a.md"})]
+    )
+
+    assert chunker.tokenizer_name == "tiktoken:cl100k_base"
+    assert chunker.count_tokens("abcde") == 5
+    assert [chunk.page_content for chunk in chunks] == ["abcde", "fghij"]
+    assert all(chunk.metadata["tokenizer"] == "tiktoken:cl100k_base" for chunk in chunks)
+
+
+# -- cleaning and metadata -------------------------------------------------
+
+
+def test_split_documents_can_skip_cleaning(monkeypatch) -> None:
+    calls: list[str] = []
+    original = chunking_module.clean_text
+
+    def counting_clean(text):
+        calls.append(text or "")
+        return original(text)
+
+    monkeypatch.setattr(chunking_module, "clean_text", counting_clean)
+
+    fixed = FixedSizeChunker(chunk_size=70, chunk_overlap=0)
+    fixed.split_documents([make_document()], clean=False)
+    assert calls == []
+
+    FixedSizeChunker(chunk_size=70, chunk_overlap=0).split_documents([make_document()])
+    assert len(calls) == 1
+
+
+def test_every_strategy_keeps_source_and_category_metadata() -> None:
+    document = make_document()
+    for strategy in ("fixed", "recursive", "token", "markdown"):
+        chunks = get_chunker(strategy, 120, 20).split_documents([document])
+        assert chunks, strategy
+        for chunk in chunks:
+            assert chunk.metadata["source"] == "linux_commands.md"
+            assert chunk.metadata["category"] == "devops"
+            assert chunk.metadata["strategy"] == strategy
+            assert chunk.page_content.strip()
+
+
+def test_chunk_ids_are_unique_across_identical_documents() -> None:
+    first = make_document()
+    second = Document(page_content=first.page_content, metadata={
+        "source": "Other.md",
+        "source_path": "devops/Other.md",
+        "category": "devops",
+    })
+    chunks = FixedSizeChunker(chunk_size=80, chunk_overlap=0).split_documents(
+        [first, second]
+    )
+
+    ids = [chunk.metadata["chunk_id"] for chunk in chunks]
+    assert len(ids) == len(set(ids))

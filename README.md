@@ -6,7 +6,8 @@ your own documents, with sources.
 The project has two stages:
 
 - **Week 1 - ingestion.** Loads, cleans, chunks and stores the documents in
-  `output/chunks.jsonl`. It has five chunking strategies and 71 tests.
+  `output/chunks.jsonl`. It has five chunking strategies, an input sandbox,
+  staged logging and 145 tests.
 - **Stage 2 - index, retrieval and answers.** Embeds every chunk with Gemini,
   stores the vectors in a local ChromaDB database, finds the most relevant
   chunks for a question, and asks a Gemini model to answer from those chunks
@@ -43,6 +44,15 @@ Everything runs in the terminal. There is no web page and no app window.
 20. [How retrieval and answers work](#20-how-retrieval-and-answers-work)
 21. [Stage 2 tests](#21-stage-2-tests)
 22. [Stage 2 limitations and troubleshooting](#22-stage-2-limitations-and-troubleshooting)
+
+**Quality, security and performance (Week 1)**
+
+23. [Architecture and data flow](#23-architecture-and-data-flow)
+24. [Security measures](#24-security-measures)
+25. [Performance improvements](#25-performance-improvements)
+26. [Logging](#26-logging)
+27. [Error handling and retries](#27-error-handling-and-retries)
+28. [Verification commands](#28-verification-commands)
 
 ---
 
@@ -91,10 +101,12 @@ stage 2, which builds the other three stages as a terminal application.
 - Safe text cleaning that keeps code indentation and Markdown structure.
 - Five chunking strategies: fixed, recursive, token, Markdown and semantic.
 - A reusable pipeline with metadata preservation and chunk validation.
-- JSONL output with stable chunk IDs.
+- JSONL output with stable chunk IDs, written atomically and streamed.
+- An input sandbox: extension allowlist, file-size limit, approved folders.
+- Staged logging with secret redaction and per-stage timings.
 - A demo script that shows how each strategy splits the same documents.
 - A comparison script with simple text-coverage checks.
-- 71 automated tests that run offline, without an API key.
+- 145 automated tests that run offline, without an API key.
 
 Stage 2 adds:
 
@@ -113,6 +125,8 @@ Cloud_DevOps_RAG/
 |   +-- __init__.py
 |   +-- common.py         # cleaning, validation, JSONL writer, helpers
 |   +-- config.py         # paths, defaults, env loading, Gemini embeddings
+|   +-- logging_utils.py  # logging setup, secret redaction, stage timings
+|   +-- security.py       # extension, size and path checks (input sandbox)
 |   +-- loaders.py        # PDF / TXT / Markdown loaders
 |   +-- chunking.py       # the five chunking strategies
 |   +-- ingestion.py      # the end-to-end pipeline and summary
@@ -149,6 +163,11 @@ Cloud_DevOps_RAG/
 |   +-- test_chunking.py
 |   +-- test_ingestion.py
 |   +-- test_semantic_rate_limit.py   # batching, backoff, quota stop (mock only)
+|   +-- test_security.py              # traversal, size limit, extensions
+|   +-- test_logging.py               # handlers, redaction, timings
+|   +-- test_storage.py               # streamed, atomic JSONL writing
+|   +-- test_performance.py           # single read, single clean, large files
+|   +-- test_cli.py                   # CLI exit codes, flags, sandbox
 |   +-- stage2_fakes.py               # fake embeddings and fake LLM
 |   +-- test_indexing.py              # index build, duplicates, updates
 |   +-- test_retrieval.py             # search, threshold, category filter
@@ -285,6 +304,17 @@ GEMINI_EMBED_MAX_RETRIES=4
 The same values are available as CLI flags: `--embed-batch-size`,
 `--embed-batch-delay` and `--embed-max-retries`.
 
+### 7.2 Safety and logging settings
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `RAG_MAX_FILE_BYTES` | `52428800` (50 MB) | Largest accepted input file. `0` disables the limit |
+| `RAG_LOG_LEVEL` | `WARNING` | Default log level: `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL` |
+| `TOKENIZER` | `regex` | Not read from the environment; choose the token tokenizer with `--tokenizer` |
+
+No other secret is read. The Gemini key is never logged; a redaction filter
+removes it from any log line, also when it is passed as an argument.
+
 ## 8. How to run
 
 Activate the virtual environment first.
@@ -309,6 +339,15 @@ python rag_cli.py --strategy semantic --chunk-size 1000
 
 # Dry run: process without writing a file
 python rag_cli.py --no-write
+
+# Read documents from another folder (the sandbox is data/ by default)
+python rag_cli.py -i D:/notes --allow-root D:/notes
+
+# Exact BPE tokens when tiktoken is installed, otherwise regex tokens
+python rag_cli.py --strategy token --chunk-size 300 --tokenizer auto
+
+# Show every pipeline event
+python rag_cli.py --no-write --log-level INFO
 ```
 
 Options:
@@ -326,6 +365,12 @@ Options:
 | `--embed-batch-size` | Semantic only: texts per Gemini request (default 100) |
 | `--embed-batch-delay` | Semantic only: seconds between Gemini requests (default 1.0) |
 | `--embed-max-retries` | Semantic only: attempts per batch (default 4) |
+| `--tokenizer` | Token strategy only: `regex` (default), `auto` or `tiktoken` |
+| `--max-file-mb` | Largest accepted file in MB (`0` disables the limit) |
+| `--allow-root` | Extra folder that inputs may come from |
+| `--no-sandbox` | Do not restrict inputs to `data/` and `--allow-root` folders |
+| `--log-level` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL` |
+| `--verbose` | Shortcut for `--log-level DEBUG` |
 
 The CLI prints an ingestion summary. It is the Week 1 command only. Indexing,
 retrieval and answers have their own commands in sections 18 and 19.
@@ -572,11 +617,13 @@ python -m pytest tests/test_chunking.py -v
 Current result:
 
 ```text
-115 passed in 18.78s
+187 passed, 2 skipped in 9.66s
 ```
 
-The 115 tests are 71 ingestion tests and 44 Stage 2 tests. Section 21 lists
-the Stage 2 tests. No test needs an API key or a network connection.
+The suite has 189 tests: 145 for Week 1 and 44 for Stage 2. The 2 skipped
+tests check symlink escapes and need a Windows account that may create
+symlinks. Section 21 lists the Stage 2 tests. No test needs an API key or a
+network connection.
 
 What the tests cover:
 
@@ -596,6 +643,14 @@ What the tests cover:
 - All four offline strategies run the full pipeline without a key.
 - Invalid chunk size and overlap values.
 - JSONL output shape, chunk IDs, append mode and end-to-end ingestion.
+- Path traversal, symlink escape, extension allowlist and the size limit.
+- Sandboxed inputs: a rejected file does not stop the other documents.
+- Logging: one handler only, level changes, and secret redaction.
+- Streamed, atomic JSONL writes, including a record that cannot be serialised.
+- Stage timings in the summary and in the JSON-friendly `as_dict()`.
+- Performance: one read per file, one clean per document, large documents.
+- CLI exit codes, `--log-level`, `--max-file-mb`, `--tokenizer`, `--no-sandbox`.
+- Tokenizer selection: regex default, `auto` fallback, `tiktoken` when present.
 
 Tests never need a real Gemini API key. They use mock embeddings only.
 
@@ -613,8 +668,16 @@ Tests never need a real Gemini API key. They use mock embeddings only.
 - **No script execution.** `.sh` and `.tf` samples are read as text examples,
   never run.
 - **No secrets in code.** Only `.env` and environment variables are used.
-- **Atomic writes.** JSONL is written to a temporary file and then moved into
-  place.
+- **Atomic writes.** JSONL is written to a unique temporary file in the
+  target folder, flushed to disk, then moved into place.
+- **One clean per document.** The pipeline cleans the text and tells the
+  chunker that it is already clean, so no text is cleaned twice.
+- **Input sandbox.** Every path is checked against the approved folders, the
+  extension allowlist and the size limit before any byte is read.
+- **Logs are data too.** API keys are redacted, document text is never logged
+  in full, and stage durations are recorded for every run.
+- **Optional dependencies stay optional.** `tiktoken` and `chromadb` are
+  imported only when a feature needs them.
 
 ## 13. Known limitations
 
@@ -1097,3 +1160,167 @@ python -m pytest tests/test_indexing.py tests/test_retrieval.py tests/test_answe
    numbers reduce this, but read the `Sources:` block to check an answer. If a
    sentence is marked `General explanation (not from your documents):`, it did
    not come from your knowledge base.
+
+## 23. Architecture and data flow
+
+```text
+inputs (files / folders)
+        |
+        v
+[1] validate   security.py      extension, size, approved folder
+        |
+        v
+[2] load       loaders.py       PDF / TXT / Markdown -> Document + metadata
+        |
+        v
+[3] clean      common.py        one pass per document, code kept intact
+        |
+        v
+[4] chunk      chunking.py      one of five strategies, ids and indexes added
+        |
+        v
+[5] validate   ingestion.py     text + required metadata + duplicate ids
+        |
+        v
+[6] store      common.py        streamed, atomic JSONL write
+```
+
+Each stage is measured. The durations appear in the summary:
+
+```text
+Timings         : load=0.013s, clean=0.000s, chunk=0.004s, write=0.029s
+```
+
+| Stage | Public function | Log events |
+| --- | --- | --- |
+| Validate | `security.validate_input_file` | `File rejected by the input sandbox` |
+| Load | `DocumentLoader.load_paths` | `Directory scan finished`, `Loaded file` |
+| Clean | `IngestionPipeline.clean` | `Cleaned documents` |
+| Chunk | `BaseChunker.split_documents` | `Chunking strategy ready`, `Chunked document finished in ... ms` |
+| Validate | `IngestionPipeline.chunk` | `Rejected chunk` |
+| Store | `write_jsonl` | `Wrote N JSONL records` |
+| Finish | `IngestionPipeline.run` | `Ingestion finished` |
+
+## 24. Security measures
+
+| Measure | Where | Notes |
+| --- | --- | --- |
+| Extension allowlist | `security.ALLOWED_EXTENSIONS` | `.pdf`, `.txt`, `.md`, `.markdown` only. Scripts and archives are never read |
+| File-size limit | `security.enforce_file_size` | 50 MB by default, `RAG_MAX_FILE_BYTES` or `--max-file-mb` |
+| Path sandbox | `security.ensure_within_roots` | A file must stay inside an approved folder; `..` and absolute escapes are refused |
+| Symlink handling | `loaders.load_directory` | Symlinked folders are not followed; an escaping link becomes a report error |
+| No script execution | Loaders | Documents are read as text. Nothing is imported or run |
+| API key handling | `config.get_gemini_api_key` | Environment or `.env` only, never in code, never printed |
+| Log redaction | `logging_utils.SecretRedactionFilter` | Google keys, `*_API_KEY`, bearer tokens and `sk-` keys are replaced by `[redacted]` |
+| Document privacy | All modules | Logs contain file names, counts and short previews at `DEBUG` only |
+| Malformed PDFs | `loaders._load_pdf` | Encrypted, broken and unreadable PDFs become a report error |
+| Safe JSONL | `common.write_jsonl` | Unique temporary file, `fsync`, then atomic replace. A failed run keeps the old file |
+| Secure temp files | `common.write_jsonl` | `tempfile.mkstemp` in the target folder, removed in `finally` |
+| Bounded retries | `config.BatchedEmbeddings` | Exponential backoff with a cap. A per-day quota stops at once |
+| No new dependencies | Whole project | Only the standard library was added |
+
+Scope: the CLI sandboxes inputs to `data/` plus `--allow-root` folders. The
+library default is "no sandbox", so existing code and tests keep working.
+Pass `allowed_roots` when you call the pipeline with untrusted paths.
+
+## 25. Performance improvements
+
+| Change | Effect |
+| --- | --- |
+| Clean once per document | The chunker receives `clean=False`, so the same text is not cleaned twice |
+| One read per text file | The text is read once and reused for the title and the document |
+| Splitter reuse | `RecursiveChunker`, `MarkdownChunker` and `SemanticChunker` build their splitters once |
+| `os.walk` instead of `glob("**/*")` | One directory pass, no repeated stat calls, no symlink loops |
+| Streamed records | `write_jsonl` takes any iterable; records are never copied into a second list |
+| Token windows from ids | The optional `tiktoken` path cuts ids and decodes once per chunk |
+| Embedding cache and batches | The same sentence is never embedded twice; requests are paced |
+| Per-stage timings | `load`, `clean`, `chunk` and `write` seconds in every summary |
+
+Measured on the sample corpus (8 documents, 28,294 characters, 43 chunks):
+
+| Chunking pass | Median time |
+| --- | --- |
+| Clean twice (old behaviour) | 1.718 ms |
+| Clean once (current) | 1.367 ms |
+
+The duplicate cleaning pass cost 0.352 ms per run, about 20.5% of the chunk
+stage. The output was identical: all 43 chunk texts matched. On the full
+CLI run the chunk stage is a few milliseconds, so the gain matters most for
+large documents and for many runs.
+
+`tests/test_performance.py` checks the behaviour: one read per file, one
+clean per document, a 70 KB document ingested in well under a second, and
+peak memory far below 100 MB.
+
+## 26. Logging
+
+The project uses the standard `logging` library. One handler is attached to
+the `src` logger, so importing a module twice cannot duplicate a line.
+
+```text
+2026-12-15 05:35:51 INFO     src.ingestion: Ingestion finished (strategy=recursive, chunks_written=65, rejected=0, errors=0, duration_s=0.05)
+```
+
+Levels in use:
+
+| Level | Examples |
+| --- | --- |
+| `DEBUG` | File paths, character counts, short previews, request numbers, stage durations |
+| `INFO` | Strategy selection, documents loaded, chunks created, JSONL written, run finished |
+| `WARNING` | Skipped or rejected file, ignored setting, retry attempt, empty document |
+| `ERROR` | Chunking failure, output write failure, input error that stops the run |
+| `CRITICAL` | Not used. A failed document never stops the whole run |
+
+Control it with `RAG_LOG_LEVEL`, `--log-level` or `--verbose`. Logging goes to
+standard error; the report goes to standard output.
+
+## 27. Error handling and retries
+
+| Problem | Behaviour |
+| --- | --- |
+| Missing file or folder | Report entry `path not found`, other inputs continue |
+| Unsupported extension | Listed as skipped, never read |
+| File above the size limit | Report entry with the limit and the file size |
+| Path outside the sandbox | Report entry, the file is never opened |
+| Empty document | Skipped with a reason |
+| Corrupted or encrypted PDF | Report entry, other documents continue |
+| Invalid chunk size or overlap | `ChunkConfigError`, CLI exit code 2 |
+| Missing API key for semantic | Clear message and a hint, no file written |
+| Retryable Gemini 429 | Bounded retries with exponential backoff and the server delay |
+| Daily quota used up | No retry, one clear message |
+| Record cannot be serialised | `JSONSerializationError`, old output file kept |
+| Output folder not writable | Report entry with the path and the OS error |
+| Keyboard interrupt | Stops the run; the old output file stays valid |
+
+Retry policy: `GEMINI_EMBED_MAX_RETRIES` attempts (default 4), delays of
+5, 10 and 20 seconds, capped at 60 seconds, or the delay the server asks for.
+A permanent error is never retried. One failed document never stops the
+others, and the summary is always printed.
+
+## 28. Verification commands
+
+```bash
+# 1. Compile every module
+python -m compileall -q src rag_cli.py demo_chunking.py compare_all.py
+
+# 2. Import check
+python -c "import src.ingestion, src.security, src.logging_utils; print('ok')"
+
+# 3. Full test suite (offline)
+python -m pytest -q
+
+# 4. Performance and security tests only
+python -m pytest tests/test_performance.py tests/test_security.py -v
+
+# 5. End-to-end ingestion with logging
+python rag_cli.py --no-write --log-level INFO
+
+# 6. Every offline strategy
+python demo_chunking.py --strategies fixed recursive token markdown
+
+# 7. JSONL validation
+python -c "import json; rows=[json.loads(l) for l in open('output/chunks.jsonl',encoding='utf-8')]; print(len(rows), len({r['chunk_id'] for r in rows}))"
+```
+
+Expected: 187 passed, 2 skipped. The two skipped tests need permission to
+create symlinks on Windows.

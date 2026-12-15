@@ -1,11 +1,13 @@
 """Cloud & DevOps RAG data ingestion pipeline (Week 1).
 
 Public modules:
-    common     - shared helpers, text cleaning and chunk validation
-    config     - paths, settings, environment variables, embeddings factory
-    loaders    - PDF / TXT / Markdown document loading with metadata
-    chunking   - five chunking strategies
-    ingestion  - the end-to-end ingestion pipeline and JSONL storage
+    common        - shared helpers, text cleaning and chunk validation
+    config        - paths, settings, environment variables, embeddings factory
+    security      - extension, size and path checks (input sandbox)
+    logging_utils - logging setup, secret redaction and stage timings
+    loaders       - PDF / TXT / Markdown document loading with metadata
+    chunking      - five chunking strategies
+    ingestion     - the end-to-end ingestion pipeline and JSONL storage
 """
 
 from src.config import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE, STRATEGIES
@@ -16,4 +18,4 @@ __all__ = [
     "STRATEGIES",
 ]
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

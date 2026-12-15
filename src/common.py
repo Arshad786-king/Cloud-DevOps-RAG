@@ -12,10 +12,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
 import re
+import shutil
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
+
+logger = logging.getLogger(__name__)
 
 MIN_CHUNK_LENGTH = 1
 """Smallest allowed chunk length (characters) after cleaning."""
@@ -56,6 +62,10 @@ class QuotaExhaustedError(PipelineError):
 
 class ChunkConfigError(ValueError):
     """Raised for invalid chunk size / overlap settings."""
+
+
+class JSONSerializationError(PipelineError):
+    """Raised when a chunk record cannot be converted to JSON."""
 
 
 # ---------------------------------------------------------------------------
@@ -196,45 +206,74 @@ def ensure_directory(path: Path | str) -> Path:
 
 def write_jsonl(
     path: Path | str,
-    records: Sequence[Mapping[str, Any]],
+    records: Iterable[Mapping[str, Any]],
     *,
     append: bool = False,
 ) -> Path:
     """Write records to a JSONL file (one JSON object per line).
 
-    The file is written to a temporary file first and then moved into place,
-    so a crash cannot leave a half-written output file.
+    Records are streamed one at a time, so a large chunk set is never held in
+    memory. The data is written to a uniquely named temporary file in the same
+    folder, flushed to disk and then moved into place, so a crash cannot leave
+    a half-written output file and two runs cannot overwrite each other's
+    temporary data.
 
     Args:
         path: Destination file path.
-        records: Mappings that can be serialized to JSON.
+        records: Any iterable of JSON-serializable mappings.
         append: Add to the existing file instead of replacing it.
 
     Returns:
         The destination path.
+
+    Raises:
+        JSONSerializationError: If a record cannot be encoded as JSON.
+        OSError: If the destination folder or file cannot be written.
     """
     destination = Path(path)
     ensure_directory(destination.parent)
-    temp_path = destination.with_suffix(destination.suffix + ".tmp")
 
-    mode = "a" if append else "w"
-    if append and not destination.exists():
-        mode = "w"
+    handle_fd, temp_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.",
+        suffix=".tmp",
+        dir=str(destination.parent),
+    )
+    temp_path = Path(temp_name)
+    written = 0
 
-    with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
-        for record in records:
-            handle.write(json.dumps(record, ensure_ascii=False))
-            handle.write("\n")
+    try:
+        with os.fdopen(handle_fd, "w", encoding="utf-8", newline="\n") as handle:
+            for index, record in enumerate(records):
+                try:
+                    line = json.dumps(record, ensure_ascii=False)
+                except (TypeError, ValueError) as exc:
+                    chunk_id = ""
+                    if isinstance(record, Mapping):
+                        chunk_id = f" (chunk_id={record.get('chunk_id')!r})"
+                    raise JSONSerializationError(
+                        f"Record {index}{chunk_id} is not JSON serializable: {exc}"
+                    ) from exc
+                handle.write(line)
+                handle.write("\n")
+                written += 1
+            handle.flush()
+            os.fsync(handle.fileno())
 
-    if append and destination.exists():
-        with destination.open("a", encoding="utf-8", newline="\n") as target:
-            with temp_path.open("r", encoding="utf-8") as source:
-                for line in source:
-                    target.write(line)
+        if append and destination.exists():
+            with destination.open("a", encoding="utf-8", newline="\n") as target:
+                with temp_path.open("r", encoding="utf-8") as source:
+                    shutil.copyfileobj(source, target)
+        else:
+            os.replace(temp_path, destination)
+    finally:
         temp_path.unlink(missing_ok=True)
-    else:
-        temp_path.replace(destination)
 
+    logger.debug(
+        "Wrote %d JSONL records (path=%s, append=%s)",
+        written,
+        destination,
+        append,
+    )
     return destination
 
 

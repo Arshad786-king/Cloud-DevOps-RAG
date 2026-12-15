@@ -33,6 +33,7 @@ from src.config import (
     has_gemini_api_key,
 )
 from src.loaders import DocumentLoader, LoadReport
+from src.logging_utils import LOG_LEVELS, configure_logging
 
 PREVIEW_LENGTH = 220
 
@@ -61,6 +62,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--samples", type=int, default=1,
         help="Number of sample chunks to print per strategy",
     )
+    parser.add_argument(
+        "--log-level", choices=LOG_LEVELS, default=None,
+        help="Log level for pipeline events (default: RAG_LOG_LEVEL or WARNING)",
+    )
     return parser
 
 
@@ -88,6 +93,7 @@ def print_samples(chunks: Sequence[Document], count: int) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    configure_logging(args.log_level)
 
     loader = DocumentLoader(base_dir=BASE_DIR)
     report: LoadReport = loader.load_paths(args.input)
@@ -98,11 +104,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {error.path}: {error.reason}")
         return 1
 
-    cleaned = [
-        Document(page_content=clean_text(doc.page_content), metadata=dict(doc.metadata))
-        for doc in report.documents
-        if clean_text(doc.page_content).strip()
-    ]
+    # Clean once per document, then tell the chunkers the text is clean.
+    cleaned: list[Document] = []
+    for document in report.documents:
+        text = clean_text(document.page_content)
+        if text.strip():
+            cleaned.append(Document(page_content=text, metadata=dict(document.metadata)))
 
     print("Cloud & DevOps RAG - chunking demonstration")
     print("=" * 60)
@@ -129,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             chunker = get_chunker(strategy, args.chunk_size, args.overlap)
-            chunks = chunker.split_documents(cleaned)
+            chunks = chunker.split_documents(cleaned, clean=False)
         except MissingAPIKeyError as exc:
             print(f"  skipped: {exc}")
             print()

@@ -12,7 +12,7 @@ Each strategy is a subclass of :class:`BaseChunker` and returns LangChain
 Strategies:
     fixed      - fixed character window with overlap
     recursive  - LangChain ``RecursiveCharacterTextSplitter``
-    token      - fixed token window with overlap
+    token      - fixed token window with overlap (real tokenizer if available)
     markdown   - LangChain ``MarkdownHeaderTextSplitter``
     semantic   - LangChain ``SemanticChunker`` with Gemini embeddings
 
@@ -21,6 +21,7 @@ Only ``semantic`` needs a Gemini API key. The other four work fully offline.
 
 from __future__ import annotations
 
+import logging
 import re
 from abc import ABC, abstractmethod
 from typing import Any, Sequence
@@ -46,8 +47,148 @@ from src.config import (
     DEFAULT_SEMANTIC_THRESHOLD_TYPE,
     create_gemini_embeddings,
 )
+from src.logging_utils import log_event, timed
+
+logger = logging.getLogger(__name__)
 
 _TOKEN_RE = re.compile(r"\w+|[^\w\s]")
+
+REGEX_TOKENIZER = "regex"
+"""Name of the built-in, dependency-free tokenizer."""
+
+DEFAULT_TIKTOKEN_ENCODING = "cl100k_base"
+"""Encoding used when the optional ``tiktoken`` package is selected."""
+
+
+class _RegexTokenizer:
+    """Deterministic tokenizer: a word or a single punctuation mark is a token.
+
+    This is not the tokenizer of a specific language model. Real models use
+    sub-word units, so a chunk with N regex tokens usually has fewer model
+    tokens. Choose a chunk size well below the model limit.
+    """
+
+    name = REGEX_TOKENIZER
+
+    def count(self, text: str) -> int:
+        return sum(1 for _ in _TOKEN_RE.finditer(text))
+
+    def spans(self, text: str) -> list[tuple[int, int]]:
+        return [(match.start(), match.end()) for match in _TOKEN_RE.finditer(text)]
+
+    def split_windows(self, text: str, size: int, overlap: int) -> list[str]:
+        spans = self.spans(text)
+        if not spans:
+            return []
+
+        step = size - overlap
+        pieces: list[str] = []
+        for start_index in range(0, len(spans), step):
+            window = spans[start_index : start_index + size]
+            if not window:
+                break
+            piece = text[window[0][0] : window[-1][1]]
+            if piece.strip():
+                pieces.append(piece)
+            if start_index + size >= len(spans):
+                break
+        return pieces
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "tokenizer": self.name,
+            "tokenizer_note": (
+                "regex tokenizer: one word or punctuation mark per token; "
+                "model tokens are usually fewer"
+            ),
+        }
+
+
+class _TiktokenTokenizer:
+    """Real BPE tokenizer from the optional ``tiktoken`` package.
+
+    Windows are cut on token ids and decoded back to text, so the chunk size is
+    an exact token count for the chosen encoding.
+
+    Raises:
+        ImportError: If ``tiktoken`` is not installed.
+    """
+
+    def __init__(self, encoding_name: str = DEFAULT_TIKTOKEN_ENCODING) -> None:
+        import tiktoken  # optional dependency, imported only when requested
+
+        self._encoding = tiktoken.get_encoding(encoding_name)
+        self.encoding_name = encoding_name
+        self.name = f"tiktoken:{encoding_name}"
+
+    def count(self, text: str) -> int:
+        return len(self._encoding.encode_ordinary(text))
+
+    def split_windows(self, text: str, size: int, overlap: int) -> list[str]:
+        ids = self._encoding.encode_ordinary(text)
+        if not ids:
+            return []
+
+        step = size - overlap
+        pieces: list[str] = []
+        for start_index in range(0, len(ids), step):
+            window = ids[start_index : start_index + size]
+            if not window:
+                break
+            piece = self._encoding.decode(window)
+            if piece.strip():
+                pieces.append(piece)
+            if start_index + size >= len(ids):
+                break
+        return pieces
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "tokenizer": self.name,
+            "tokenizer_note": (
+                f"tiktoken BPE tokenizer ({self.encoding_name}); the chunk size "
+                "is an exact token count for this encoding"
+            ),
+        }
+
+
+def _build_tokenizer(requested: str | None) -> Any:
+    """Return a tokenizer for ``requested``.
+
+    ``regex`` (default) needs no dependency. ``auto`` uses ``tiktoken`` when it
+    is installed and falls back to the regex tokenizer with a warning.
+    ``tiktoken`` requires the package and raises otherwise, so a chunk size is
+    never mislabeled as a model token count by accident.
+    """
+    name = (requested or REGEX_TOKENIZER).strip().lower()
+    if name == REGEX_TOKENIZER:
+        return _RegexTokenizer()
+
+    if name in ("auto", "tiktoken", DEFAULT_TIKTOKEN_ENCODING):
+        encoding_name = (
+            DEFAULT_TIKTOKEN_ENCODING
+            if name in ("auto", "tiktoken")
+            else name
+        )
+        try:
+            tokenizer = _TiktokenTokenizer(encoding_name)
+        except ImportError:
+            if name == "auto":
+                logger.warning(
+                    "tiktoken is not installed, so TokenChunker falls back to "
+                    "the regex tokenizer. Install tiktoken for exact model "
+                    "tokens, or pass tokenizer='regex' to hide this warning."
+                )
+                return _RegexTokenizer()
+            raise ChunkConfigError(
+                f"tokenizer={requested!r} needs the optional tiktoken package. "
+                "Run `pip install tiktoken`, or use tokenizer='regex'."
+            ) from None
+        return tokenizer
+
+    raise ChunkConfigError(
+        f"Unknown tokenizer {requested!r}. Choose from: regex, auto, tiktoken."
+    )
 
 
 class BaseChunker(ABC):
@@ -75,17 +216,40 @@ class BaseChunker(ABC):
 
     # -- public API --------------------------------------------------------
 
-    def split_documents(self, documents: Sequence[Document]) -> list[Document]:
-        """Split documents and attach ids, indexes and strategy metadata."""
+    def split_documents(
+        self,
+        documents: Sequence[Document],
+        *,
+        clean: bool = True,
+    ) -> list[Document]:
+        """Split documents and attach ids, indexes and strategy metadata.
+
+        Args:
+            documents: Source documents.
+            clean: Clean the text before splitting. Set ``False`` when the
+                caller already cleaned it (the pipeline does this) to avoid
+                cleaning the same text twice.
+        """
         output: list[Document] = []
 
         for document in documents:
-            text = clean_text(document.page_content)
+            text = clean_text(document.page_content) if clean else (document.page_content or "")
             if not is_valid_chunk_text(text):
+                logger.debug(
+                    "Document has no usable text after cleaning (source=%s)",
+                    document.metadata.get("source"),
+                )
                 continue
 
             source_metadata = dict(document.metadata)
-            pieces = self.split_text(text, source_metadata)
+            with timed(
+                logger,
+                "Chunked document",
+                source=source_metadata.get("source"),
+                strategy=self.name,
+                characters=len(text),
+            ) as timer:
+                pieces = self.split_text(text, source_metadata)
 
             chunk_index = 0
             for piece in pieces:
@@ -102,8 +266,19 @@ class BaseChunker(ABC):
                 metadata["chunk_index"] = chunk_index
                 metadata["strategy"] = self.name
                 metadata["chunk_length"] = len(content)
+                metadata.update(self.extra_metadata())
                 output.append(Document(page_content=content, metadata=metadata))
                 chunk_index += 1
+
+            logger.debug(
+                "Chunking result (source=%s, strategy=%s, chunks=%d, "
+                "rejected=%d, duration_ms=%.1f)",
+                source_metadata.get("source"),
+                self.name,
+                chunk_index,
+                len(pieces) - chunk_index,
+                timer.elapsed_ms,
+            )
 
         return output
 
@@ -115,14 +290,20 @@ class BaseChunker(ABC):
     ) -> list[Document]:
         """Split one cleaned document text into chunk documents."""
 
+    def extra_metadata(self) -> dict[str, Any]:
+        """Metadata that describes how the chunk was produced."""
+        return {}
+
     def describe(self) -> dict[str, Any]:
         """Return a short description of the strategy for reports."""
-        return {
+        description = {
             "strategy": self.name,
             "chunk_size": self.chunk_size,
             "chunk_overlap": self.chunk_overlap,
             "unit": self.unit,
         }
+        description.update(self.extra_metadata())
+        return description
 
     # -- helpers -----------------------------------------------------------
 
@@ -193,20 +374,20 @@ class RecursiveChunker(BaseChunker):
             separators
             or ["\n\n", "\n", ". ", "? ", "! ", "; ", ", ", " ", ""]
         )
-
-    def split_text(
-        self,
-        text: str,
-        metadata: dict[str, Any] | None = None,
-    ) -> list[Document]:
-        splitter = RecursiveCharacterTextSplitter(
+        self._splitter = RecursiveCharacterTextSplitter(
             chunk_size=self.chunk_size,
             chunk_overlap=self.chunk_overlap,
             separators=self.separators,
             length_function=len,
             add_start_index=True,
         )
-        documents = splitter.create_documents(
+
+    def split_text(
+        self,
+        text: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> list[Document]:
+        documents = self._splitter.create_documents(
             [text], metadatas=[dict(metadata or {})]
         )
         return [
@@ -217,53 +398,61 @@ class RecursiveChunker(BaseChunker):
 class TokenChunker(BaseChunker):
     """Split text into fixed-size token windows with overlap.
 
-    Tokenizer: a regular expression that treats every word and every single
-    punctuation mark as one token (``\\w+|[^\\w\\s]``). This is deterministic
-    and needs no extra dependency.
+    Two tokenizers are available:
 
-    Limitation: it is not the tokenizer of a specific LLM. Gemini and GPT
-    tokenizers use sub-word units, so the real token count of a chunk is
-    usually lower, but not identical. Use a smaller ``chunk_size`` than the
-    model limit to stay safe.
+    * ``regex`` (default) - a regular expression that treats every word and
+      every punctuation mark as one token (``\\w+|[^\\w\\s]``). It is
+      deterministic and needs no extra dependency, but it is not the tokenizer
+      of a specific language model.
+    * ``tiktoken`` / ``auto`` - the real BPE tokenizer from the optional
+      ``tiktoken`` package. ``auto`` uses it when installed and falls back to
+      the regex tokenizer with a warning; ``tiktoken`` raises when the package
+      is missing.
+
+    The tokenizer name is stored in every chunk's ``tokenizer`` metadata, so a
+    chunk can never be mistaken for a model-token chunk by accident.
     """
 
     name = "token"
     unit = "tokens"
 
+    def __init__(
+        self,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+        *,
+        tokenizer: str | None = REGEX_TOKENIZER,
+    ) -> None:
+        super().__init__(chunk_size, chunk_overlap)
+        self._tokenizer = _build_tokenizer(tokenizer)
+        self.tokenizer_name: str = self._tokenizer.name
+
     @staticmethod
     def token_spans(text: str) -> list[tuple[int, int]]:
-        """Return the ``(start, end)`` character span of every token."""
-        return [(match.start(), match.end()) for match in _TOKEN_RE.finditer(text)]
+        """Return the ``(start, end)`` character span of every regex token."""
+        return _RegexTokenizer().spans(text)
 
     def count_tokens(self, text: str) -> int:
-        """Return the number of tokens in ``text``."""
-        return len(self.token_spans(text))
+        """Return the number of tokens in ``text`` for the active tokenizer."""
+        return self._tokenizer.count(text)
 
     def split_text(
         self,
         text: str,
         metadata: dict[str, Any] | None = None,
     ) -> list[Document]:
-        spans = self.token_spans(text)
-        if not spans:
-            return []
+        pieces = self._tokenizer.split_windows(
+            text, self.chunk_size, self.chunk_overlap
+        )
+        return [self._document(piece) for piece in pieces if piece.strip()]
 
-        step = self.chunk_size - self.chunk_overlap
-        chunks: list[Document] = []
+    def extra_metadata(self) -> dict[str, Any]:
+        return {"tokenizer": self.tokenizer_name}
 
-        for start_index in range(0, len(spans), step):
-            window = spans[start_index : start_index + self.chunk_size]
-            if not window:
-                break
-            start = window[0][0]
-            end = window[-1][1]
-            piece = text[start:end]
-            if piece.strip():
-                chunks.append(self._document(piece))
-            if start_index + self.chunk_size >= len(spans):
-                break
-
-        return chunks
+    def describe(self) -> dict[str, Any]:
+        description = super().describe()
+        description.update(self._tokenizer.describe())
+        return description
 
 
 class MarkdownChunker(BaseChunker):
@@ -300,6 +489,7 @@ class MarkdownChunker(BaseChunker):
             chunk_overlap=self.chunk_overlap,
             separators=["\n\n", "\n", ". ", " ", ""],
         )
+        self._fallback_chunker = RecursiveChunker(self.chunk_size, self.chunk_overlap)
 
     def split_text(
         self,
@@ -307,9 +497,11 @@ class MarkdownChunker(BaseChunker):
         metadata: dict[str, Any] | None = None,
     ) -> list[Document]:
         if not any(line.lstrip().startswith("#") for line in text.splitlines()):
-            return RecursiveChunker(self.chunk_size, self.chunk_overlap).split_text(
-                text, metadata
+            logger.debug(
+                "No Markdown headings found, using recursive splitting%s",
+                f" (source={metadata.get('source')})" if metadata else "",
             )
+            return self._fallback_chunker.split_text(text, metadata)
 
         try:
             sections = self._header_splitter.split_text(text)
@@ -428,6 +620,11 @@ class SemanticChunker(BaseChunker):
             breakpoint_threshold_amount=self.breakpoint_threshold_amount,
             add_start_index=True,
         )
+        logger.debug(
+            "Semantic splitter created (threshold_type=%s, threshold=%s)",
+            self.breakpoint_threshold_type,
+            self.breakpoint_threshold_amount,
+        )
         return self._splitter
 
     def split_text(
@@ -479,7 +676,8 @@ def get_chunker(
         chunk_size: Maximum chunk size.
         chunk_overlap: Overlap between chunks.
         **kwargs: Extra arguments passed to the chunker (for example
-            ``embeddings`` for the semantic strategy).
+            ``embeddings`` for the semantic strategy, ``tokenizer`` for the
+            token strategy).
 
     Raises:
         ChunkConfigError: For an unknown strategy or invalid size settings.
@@ -490,6 +688,16 @@ def get_chunker(
             f"Unknown strategy {strategy!r}. "
             f"Choose from: {', '.join(_CHUNKER_CLASSES)}"
         )
-    return chunker_class(
+    chunker = chunker_class(
         chunk_size=chunk_size, chunk_overlap=chunk_overlap, **kwargs
     )
+    log_event(
+        logger,
+        logging.INFO,
+        "Chunking strategy ready",
+        strategy=strategy,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        unit=chunker.unit,
+    )
+    return chunker

@@ -123,3 +123,61 @@ def test_load_documents_helper(sample_tree: Path) -> None:
     report = load_documents([sample_tree / "devops"], base_dir=sample_tree)
     assert len(report.documents) == 2
     assert report.file_count == 2
+
+
+def test_markdown_variants_are_loaded(tmp_path: Path) -> None:
+    (tmp_path / "guide.markdown").write_text("# Guide\n\nText here.\n", encoding="utf-8")
+
+    documents = DocumentLoader(base_dir=tmp_path).load_file(tmp_path / "guide.markdown")
+
+    assert documents[0].metadata["file_type"] == "markdown"
+    assert documents[0].metadata["title"] == "Guide"
+
+
+def test_multiple_files_are_loaded_in_order(tmp_path: Path) -> None:
+    (tmp_path / "a.md").write_text("# A\n\nAlpha.\n", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("Bravo.\n", encoding="utf-8")
+
+    report = load_documents([tmp_path / "a.md", tmp_path / "b.txt"], base_dir=tmp_path)
+
+    assert [doc.metadata["source"] for doc in report.documents] == ["a.md", "b.txt"]
+    assert report.file_count == 2
+    assert report.errors == []
+
+
+def test_missing_directory_is_reported(tmp_path: Path) -> None:
+    report = DocumentLoader(base_dir=tmp_path).load_directory(tmp_path / "absent")
+
+    assert report.documents == []
+    assert report.errors[0].reason == "directory not found"
+
+
+def test_path_that_is_not_a_directory_is_reported(tmp_path: Path) -> None:
+    file_path = tmp_path / "file.md"
+    file_path.write_text("text", encoding="utf-8")
+
+    report = DocumentLoader(base_dir=tmp_path).load_directory(file_path)
+
+    assert report.documents == []
+    assert report.errors[0].reason == "not a directory"
+
+
+def test_directory_load_is_not_recursive_when_asked(
+    sample_tree: Path, tmp_path: Path
+) -> None:
+    (sample_tree / "top.md").write_text("# Top\n\nTop text.\n", encoding="utf-8")
+
+    report = DocumentLoader(base_dir=sample_tree, recursive=False).load_directory(
+        sample_tree
+    )
+
+    assert [doc.metadata["source"] for doc in report.documents] == ["top.md"]
+
+
+def test_load_report_summary_counts_files(sample_tree: Path) -> None:
+    report = DocumentLoader(base_dir=sample_tree).load_directory(sample_tree)
+    summary = report.summary()
+
+    assert summary["files_loaded"] == 4
+    assert summary["documents"] == 5
+    assert summary["errors"] == []

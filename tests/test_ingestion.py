@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from langchain_core.documents import Document
 
+from src.chunking import BaseChunker
 from src.common import ChunkConfigError
 from src.ingestion import (
     IngestionPipeline,
@@ -240,3 +241,100 @@ def test_metadata_is_preserved_across_strategies(
             assert record["file_type"] == "markdown"
             assert record["category"] == "cloud"
             assert record["chunk_index"] >= 0
+
+
+# -- observability and failure handling ------------------------------------
+
+
+def test_summary_reports_stage_timings(
+    pipeline: IngestionPipeline, sample_tree: Path
+) -> None:
+    summary = pipeline.run([sample_tree])
+
+    assert set(summary.timings) >= {"load", "clean", "chunk", "write"}
+    assert all(value >= 0 for value in summary.timings.values())
+    assert summary.duration_seconds > 0
+    report = summary.format_report()
+    assert "Timings         :" in report
+    assert summary.as_dict()["timings"] == summary.timings
+
+
+def test_token_records_include_the_tokenizer(tmp_path: Path, sample_tree: Path) -> None:
+    output = tmp_path / "token.jsonl"
+    summary = run_ingestion(
+        [sample_tree / "devops"],
+        strategy="token",
+        chunk_size=100,
+        chunk_overlap=10,
+        output_path=output,
+        base_dir=sample_tree,
+    )
+
+    records = read_jsonl(output)
+    assert summary.chunks_written == len(records) > 0
+    assert all(record["tokenizer"] == "regex" for record in records)
+
+
+def test_serialization_error_is_reported_not_raised(
+    tmp_path: Path, sample_tree: Path
+) -> None:
+    class BadChunker(BaseChunker):
+        name = "fixed"
+
+        def split_text(self, text, metadata=None):
+            return [Document(page_content="text", metadata={"bad": object()})]
+
+    pipeline = IngestionPipeline(
+        strategy="fixed",
+        chunker=BadChunker(200, 20),
+        output_path=tmp_path / "chunks.jsonl",
+        base_dir=sample_tree,
+    )
+    summary = pipeline.run([sample_tree / "cloud"])
+
+    assert summary.chunks_written == 0
+    assert any("not JSON serializable" in error["reason"] for error in summary.errors)
+    assert not (tmp_path / "chunks.jsonl").exists()
+
+
+def test_unwritable_output_path_is_reported(
+    tmp_path: Path, sample_tree: Path
+) -> None:
+    blocker = tmp_path / "blocked"
+    blocker.write_text("not a folder", encoding="utf-8")
+
+    summary = run_ingestion(
+        [sample_tree / "cloud"],
+        strategy="fixed",
+        chunk_size=200,
+        chunk_overlap=20,
+        output_path=blocker / "chunks.jsonl",
+        base_dir=sample_tree,
+    )
+
+    assert summary.chunks_written == 0
+    assert summary.errors
+    assert "blocked" in summary.errors[-1]["path"]
+    assert summary.duration_seconds > 0
+
+
+def test_security_errors_do_not_stop_other_documents(
+    tmp_path: Path, sample_tree: Path
+) -> None:
+    outside = tmp_path / "outside.md"
+    outside.write_text("# Outside\n\nSecret text.\n", encoding="utf-8")
+
+    summary = run_ingestion(
+        [outside, sample_tree / "cloud"],
+        strategy="fixed",
+        chunk_size=200,
+        chunk_overlap=20,
+        output_path=tmp_path / "chunks.jsonl",
+        base_dir=sample_tree,
+        allowed_roots=[sample_tree],
+    )
+
+    assert summary.chunks_written > 0
+    assert any("outside the approved" in error["reason"] for error in summary.errors)
+    records = read_jsonl(Path(summary.output_path))
+    assert all(record["source"] == "cloud_basics.md" for record in records)

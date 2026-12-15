@@ -236,6 +236,13 @@ class BatchedEmbeddings:
         self._sleep = sleep
         self._cache: dict[str, list[float]] = {}
         self._request_count = 0
+        logger.debug(
+            "Batched embeddings ready (batch_size=%d, batch_delay=%.1fs, "
+            "max_retries=%d)",
+            self.batch_size,
+            self.batch_delay,
+            self.max_retries,
+        )
 
     # -- public API --------------------------------------------------------
 
@@ -279,6 +286,13 @@ class BatchedEmbeddings:
             if self._request_count and self.batch_delay > 0:
                 self._sleep(self.batch_delay)
             self._request_count += 1
+            logger.debug(
+                "Embedding request started (request=%d, attempt=%d/%d, texts=%d)",
+                self._request_count,
+                attempt,
+                self.max_retries,
+                len(texts) if hasattr(texts, "__len__") else 1,
+            )
 
             try:
                 return func(texts, **kwargs)
@@ -300,11 +314,13 @@ class BatchedEmbeddings:
                     wait = server_delay
                 wait = min(wait, self.max_delay)
                 logger.warning(
-                    "Gemini rate limit (attempt %d/%d). Waiting %.1fs.",
+                    "Gemini rate limit (attempt %d/%d, request=%d). Waiting %.1fs.",
                     attempt,
                     self.max_retries,
+                    self._request_count,
                     wait,
                 )
+                logger.debug("Retrying after temporary error: %s", str(exc)[:300])
                 self._sleep(wait)
 
         raise RateLimitError(RATE_LIMIT_MESSAGE)  # pragma: no cover

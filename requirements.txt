@@ -10,6 +10,10 @@ langchain-google-genai>=2.1.5,<3.0
 # Document loading
 pypdf>=5.1.0
 
+# Optional: exact BPE token counts for `--strategy token --tokenizer tiktoken`.
+# The default regex tokenizer needs no extra package, so this stays optional.
+# tiktoken>=0.7
+
 # Vector store (Stage 2 indexing and retrieval)
 chromadb>=1.0,<2.0
 
