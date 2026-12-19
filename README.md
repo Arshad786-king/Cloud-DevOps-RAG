@@ -7,11 +7,11 @@ The project has two stages:
 
 - **Week 1 - ingestion.** Loads, cleans, chunks and stores the documents in
   `output/chunks.jsonl`. It has five chunking strategies, an input sandbox,
-  staged logging and 145 tests.
+  staged logging and 124 tests.
 - **Stage 2 - index, retrieval and answers.** Embeds every chunk with Gemini,
   stores the vectors in a local ChromaDB database, finds the most relevant
   chunks for a question, and asks a Gemini model to answer from those chunks
-  only. It has 44 more tests.
+  only. It has 65 more tests.
 
 Everything runs in the terminal. There is no web page and no app window.
 
@@ -106,7 +106,8 @@ stage 2, which builds the other three stages as a terminal application.
 - Staged logging with secret redaction and per-stage timings.
 - A demo script that shows how each strategy splits the same documents.
 - A comparison script with simple text-coverage checks.
-- 145 automated tests that run offline, without an API key.
+- 124 automated tests that run offline, without an API key (2 skip on
+  Windows accounts that may not create symlinks).
 
 Stage 2 adds:
 
@@ -114,7 +115,7 @@ Stage 2 adds:
 - Retrieval with scores, a score threshold and a category filter.
 - Grounded answers with `[1]` citations, source files and heading paths.
 - A refusal sentence when the knowledge base is not enough.
-- An interactive terminal assistant and 44 more offline tests.
+- An interactive terminal assistant and 65 more offline tests.
 
 ## 4. Project structure
 
@@ -617,10 +618,10 @@ python -m pytest tests/test_chunking.py -v
 Current result:
 
 ```text
-187 passed, 2 skipped in 9.66s
+187 passed, 2 skipped in 19.7s
 ```
 
-The suite has 189 tests: 145 for Week 1 and 44 for Stage 2. The 2 skipped
+The suite has 189 tests: 124 for Week 1 and 65 for Stage 2. The 2 skipped
 tests check symlink escapes and need a Windows account that may create
 symlinks. Section 21 lists the Stage 2 tests. No test needs an API key or a
 network connection.
@@ -1078,16 +1079,16 @@ same numbers that the answer uses.
 ## 21. Stage 2 tests
 
 ```bash
-python -m pytest -q
+python -m pytest -q tests/test_indexing.py tests/test_retrieval.py tests/test_answering.py tests/test_semantic_rate_limit.py
 ```
 
 Current result:
 
 ```text
-115 passed, 1 warning in 11.22s
+65 passed, 1 warning in 11.2s
 ```
 
-The 44 Stage 2 tests run offline. They use `tests/stage2_fakes.py`, which has
+The 65 Stage 2 tests run offline. They use `tests/stage2_fakes.py`, which has
 a fake embeddings object and a fake chat model. No real Gemini quota is used.
 
 What they cover:
